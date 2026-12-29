@@ -1,0 +1,125 @@
+# awsread rules: the one rule list used by both the Bash and PowerShell versions.
+#
+# Each line is:   action  service  operation  condition  reason
+#
+#   action     allow or deny
+#   service    AWS CLI service name (ec2, s3api, sts ...), "*" for any service,
+#              or "-" when the command has no service (for example "aws --version")
+#   operation  operation name (describe-instances), a pattern with "*"
+#              (describe-*), or "-" when there is no operation
+#   condition  "-"        no condition, the rule matches on service and operation
+#              "--flag"   the rule matches only when this argument is present
+#                         (as "--flag", or "--flag=value")
+#              "!--flag"  the rule matches only when this argument is NOT present
+#              a plain word (for example userData) must appear as an argument value
+#   reason     the rest of the line, shown when the rule decides a command
+#
+# The first rule that matches decides. Anything that matches no rule is blocked.
+# Local rules (see README) are read before this file, so they win.
+# Matching ignores upper and lower case.
+
+# ---------------------------------------------------------------------------
+# Global options that are unsafe on any command
+# ---------------------------------------------------------------------------
+deny   *               *                               --debug                 Debug output can print request headers that carry credentials.
+deny   *               *                               --cli-auto-prompt       Auto-prompt lets you pick a different command after the check has run.
+
+# ---------------------------------------------------------------------------
+# Local CLI commands
+# ---------------------------------------------------------------------------
+allow  -               -                               --version               Shows the AWS CLI version.
+allow  help            *                               -                       Shows AWS CLI help.
+allow  *               help                            -                       Shows help for a service.
+deny   configure       get                             -                       Can print stored access keys from your AWS config.
+deny   configure       export-credentials              -                       Prints your current credentials.
+allow  configure       list                            -                       Shows which profile and region are in use; keys are masked.
+allow  configure       list-profiles                   -                       Lists profile names.
+allow  sso             login                           -                       Signs in through IAM Identity Center; changes no AWS resources.
+allow  sso             logout                          -                       Signs out of IAM Identity Center.
+deny   sso             get-role-credentials            -                       Returns temporary credentials for a role.
+
+# ---------------------------------------------------------------------------
+# Secrets and parameters
+# ---------------------------------------------------------------------------
+deny   secretsmanager  get-secret-value                -                       Returns the secret value in plain text.
+deny   secretsmanager  batch-get-secret-value          -                       Returns secret values in plain text.
+deny   ssm             get-parameter                   --with-decryption       Decrypts SecureString parameters.
+deny   ssm             get-parameters                  --with-decryption       Decrypts SecureString parameters.
+deny   ssm             get-parameters-by-path          --with-decryption       Decrypts SecureString parameters.
+deny   ssm             get-parameter-history           --with-decryption       Decrypts old values of SecureString parameters.
+deny   kms             decrypt                         -                       Decrypts data with a KMS key.
+deny   kms             generate-data-key*              -                       Creates data keys, including a plain text copy.
+
+# ---------------------------------------------------------------------------
+# Credentials, tokens and sign-in
+# ---------------------------------------------------------------------------
+deny   sts             get-session-token               -                       Creates new temporary credentials.
+deny   sts             get-federation-token            -                       Creates new temporary credentials.
+deny   sts             assume-role*                    -                       Creates credentials for another role.
+deny   iam             create-access-key               -                       Creates a long-lived access key.
+deny   iam             create-login-profile            -                       Creates a console password.
+deny   ecr             get-login-password              -                       Returns a registry password.
+deny   ecr             get-login                       -                       Returns a registry login command with a password.
+deny   ecr             get-authorization-token         -                       Returns a registry token.
+deny   ecr-public      get-login-password              -                       Returns a registry password.
+deny   ecr-public      get-authorization-token         -                       Returns a registry token.
+deny   codeartifact    get-authorization-token         -                       Returns a package repository token.
+deny   eks             get-token                       -                       Returns a Kubernetes cluster token.
+deny   redshift        get-cluster-credentials*        -                       Returns database credentials.
+deny   redshift-serverless get-credentials             -                       Returns database credentials.
+deny   cognito-identity get-credentials-for-identity   -                       Returns temporary credentials.
+deny   cognito-identity get-open-id-token*             -                       Returns sign-in tokens.
+deny   connect         get-federation-token            -                       Returns sign-in tokens.
+deny   ec2             get-password-data               -                       Returns the encrypted Windows administrator password.
+deny   lightsail       get-instance-access-details     -                       Returns SSH keys or passwords for an instance.
+deny   lightsail       get-relational-database-master-user-password -          Returns the database master password.
+deny   gamelift        get-instance-access             -                       Returns credentials for a fleet instance.
+
+# ---------------------------------------------------------------------------
+# Reads that can carry secrets or download data
+# ---------------------------------------------------------------------------
+deny   ec2             describe-instance-attribute     userData                Instance user data often holds passwords and keys.
+deny   ec2             get-launch-template-data        -                       Includes instance user data.
+deny   glue            get-connection                  !--hide-password        Returns connection passwords unless --hide-password is used.
+deny   glue            get-connections                 !--hide-password        Returns connection passwords unless --hide-password is used.
+deny   apigateway      get-api-key                     --include-value         Returns the API key value.
+deny   apigateway      get-api-keys                    --include-values        Returns API key values.
+deny   appsync         list-api-keys                   -                       Returns API key values.
+deny   lambda          get-function                    -                       Returns a download link for the function code.
+deny   lambda          get-layer-version*              -                       Returns a download link for the layer code.
+deny   ecr             get-download-url-for-layer      -                       Returns a download link for an image layer.
+deny   cloudformation  get-template                    -                       Templates can contain hard-coded values. Allow it in your local rules if you need it.
+deny   s3api           get-object                      -                       Downloads object contents.
+deny   s3api           get-object-torrent              -                       Downloads object contents.
+deny   dynamodb        get-item                        -                       Reads table data, not just table settings.
+deny   dynamodb        batch-get-item                  -                       Reads table data, not just table settings.
+deny   kinesis         get-records                     -                       Reads stream data.
+deny   quicksight      get-*-embed-url                 -                       Creates a sign-in link to a dashboard.
+
+# ---------------------------------------------------------------------------
+# High-level S3 commands
+# ---------------------------------------------------------------------------
+allow  s3              ls                              -                       Lists buckets and objects.
+deny   s3              cp                              -                       Copies objects (upload or download).
+deny   s3              sync                            -                       Copies objects (upload or download).
+deny   s3              presign                         -                       Creates a link that anyone can use to download an object.
+
+# ---------------------------------------------------------------------------
+# Shell access
+# ---------------------------------------------------------------------------
+deny   ssm             start-session                   -                       Opens a shell on an instance.
+deny   ecs             execute-command                 -                       Opens a shell in a running container.
+
+# ---------------------------------------------------------------------------
+# Read-only operations
+# ---------------------------------------------------------------------------
+allow  *               describe-*                      -                       Describe calls return resource details without changing them.
+allow  *               list-*                          -                       List calls return resource names and details without changing them.
+allow  *               get-*                           -                       Get calls read settings and state without changing them.
+allow  *               head-*                          -                       Head calls read object or bucket metadata.
+allow  *               wait                            -                       Waiters poll describe calls until a state is reached.
+allow  cloudtrail      lookup-events                   -                       Searches CloudTrail management events.
+allow  logs            filter-log-events               -                       Searches log events.
+allow  logs            start-query                     -                       Starts a Logs Insights query; changes no resources.
+allow  logs            stop-query                      -                       Stops a Logs Insights query you started.
+allow  sts             decode-authorization-message    -                       Explains why a request was denied.

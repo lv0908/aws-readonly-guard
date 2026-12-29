@@ -1,0 +1,68 @@
+# Shared test cases: both the Bats and Pester suites read this file, so the
+# Bash and PowerShell versions must reach the same decision for every line.
+# Format: expected decision (allow or deny), a tab, then the aws arguments
+# separated by single spaces.
+allow	ec2 describe-instances
+allow	ecs list-clusters
+allow	--profile dev ecs describe-services --cluster web --services api
+allow	--profile=dev --region eu-west-1 ecs list-services --cluster web
+allow	--region eu-west-2 --output json iam get-account-summary
+allow	sts get-caller-identity
+allow	s3 ls
+allow	s3 ls s3://my-bucket --recursive
+allow	s3api head-object --bucket b --key k
+allow	s3api get-bucket-policy --bucket b
+allow	ssm get-parameter --name /app/env
+allow	ssm get-parameters-by-path --path /app --no-with-decryption
+allow	logs filter-log-events --log-group-name /ecs/web
+allow	cloudtrail lookup-events --max-results 5
+allow	ecs wait services-stable --cluster web --services api
+allow	--version
+allow	help
+allow	ec2 help
+allow	ec2 describe-instance-attribute --instance-id i-123 --attribute instanceType
+allow	glue get-connection --name db --hide-password
+allow	configure list
+allow	sso login --profile dev
+allow	EC2 Describe-Instances
+deny	ec2 run-instances --image-id ami-123
+deny	ec2 terminate-instances --instance-ids i-123
+deny	s3 rm s3://my-bucket/key
+deny	s3 cp s3://my-bucket/key .
+deny	s3 sync s3://my-bucket .
+deny	s3 presign s3://my-bucket/key
+deny	s3api get-object --bucket b --key k out.txt
+deny	s3api put-object --bucket b --key k
+deny	secretsmanager get-secret-value --secret-id db
+deny	secretsmanager batch-get-secret-value --secret-id-list a b
+deny	ssm get-parameter --name /app/db --with-decryption
+deny	ssm get-parameters --names a b --with-decryption
+deny	ssm get-parameters-by-path --path /app --with-decryption
+deny	ssm get-parameter --name /app/db --with-decr
+deny	ssm get-parameter --cli-input-json {"Name":"/app/db","WithDecryption":true}
+deny	kms decrypt --ciphertext-blob fileb://x
+deny	sts get-session-token
+deny	sts assume-role --role-arn arn:aws:iam::111122223333:role/x --role-session-name s
+deny	sts get-federation-token --name x
+deny	iam create-access-key --user-name x
+deny	ecr get-login-password --region eu-west-1
+deny	eks get-token --cluster-name c
+deny	lambda get-function --function-name f
+deny	cloudformation get-template --stack-name s
+deny	ec2 get-password-data --instance-id i-123
+deny	ec2 describe-instance-attribute --instance-id i-123 --attribute userData
+deny	ec2 describe-instance-attribute --instance-id i-123 --attribute=userData
+deny	glue get-connection --name db
+deny	apigateway get-api-keys --include-values
+deny	dynamodb get-item --table-name t --key {}
+deny	configure get aws_secret_access_key
+deny	configure set region eu-west-1
+deny	ssm start-session --target i-123
+deny	ecs execute-command --cluster c --task t --interactive --command sh
+deny	--debug ec2 describe-instances
+deny	ec2 describe-instances --debug
+deny	--cli-auto-prompt ec2 describe-instances
+deny	ec2 describe-instances --deb
+deny	ec2
+deny	ec2 create-tags --resources i-1 --tags Key=a,Value=b
+deny	ecs update-service --cluster c --service s --desired-count 0

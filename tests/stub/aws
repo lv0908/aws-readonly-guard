@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stand-in for the AWS CLI in tests. Nothing here talks to AWS.
+if [ -n "${STUB_CALLS:-}" ]; then printf '%s\n' "$*" >> "$STUB_CALLS"; fi
+case " $* " in
+    *" sts get-caller-identity "*) printf '%s\n' "${STUB_ACCOUNT:-111122223333}"; exit 0 ;;
+esac
+printf 'STUB-AWS %s\n' "$*"
+exit "${STUB_EXIT:-0}"

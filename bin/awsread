@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+# awsread - run an AWS CLI command only if it is read-only.
+#
+# Checks the command against a rule list (rules/awsread.rules) before anything
+# is sent to AWS. Works with Bash 3.2 and later, so it runs on Linux, macOS
+# and AWS CloudShell. See README.md for usage.
+#
+# SPDX-License-Identifier: MIT
+
+set -u
+
+AWSREAD_VERSION="0.1.0"
+
+EXIT_USAGE=2
+EXIT_BLOCKED=3
+EXIT_ACCOUNT=4
+EXIT_NO_AWS=127
+
+# AWS CLI global options that take a value. Used to find the service and
+# operation names in the command line.
+GLOBAL_VALUE_OPTS=" --profile --region --output --query --endpoint-url --color --ca-bundle --cli-read-timeout --cli-connect-timeout --cli-binary-format "
+# Global options passed on to the account check (sts get-caller-identity).
+ACCOUNT_CHECK_OPTS=" --profile --region --ca-bundle --cli-read-timeout --cli-connect-timeout "
+ACCOUNT_CHECK_FLAGS=" --no-verify-ssl "
+
+# Option names whose values are hidden in the log and in --explain output.
+SENSITIVE_OPT_RE='(secret|password|passwd|token|plaintext|private-key|credential|key-material)'
+# ...except names and IDs, which are useful in the log.
+NOT_SENSITIVE_RE='-(id|ids|name|names|arn|list|type)$'
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+err() { printf '%s\n' "$*" >&2; }
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Directory of this script, following symlinks (macOS has no readlink -f).
+script_dir() {
+    local src="${BASH_SOURCE[0]}" dir
+    while [ -h "$src" ]; do
+        dir=$(cd -P "$(dirname "$src")" && pwd)
+        src=$(readlink "$src")
+        case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+usage() {
+    cat <<'EOF'
+Usage: awsread [awsread options] [aws global options] <service> <operation> [arguments]
+
+Runs an AWS CLI command only if the rule list says it is read-only.
+Blocked commands are never sent to AWS.
+
+awsread options (put these first):
+  --explain               Show the decision and the rule behind it. Runs nothing.
+  --expect-account ID     Run only if the profile's account ID is ID.
+                          (or set AWSREAD_EXPECT_ACCOUNT)
+  --rules FILE            Use FILE instead of the built-in rule list.
+  --log-file FILE         Write the history log to FILE.
+  --no-log                Don't write the history log.
+  --list-rules            Print the rules in the order they are checked.
+  --awsread-version       Print the awsread version.
+  -h, --help              Show this help.
+
+Examples:
+  awsread ecs list-clusters
+  awsread --profile dev ecs describe-services --cluster web --services api
+  awsread --explain secretsmanager get-secret-value --secret-id db
+  awsread --expect-account 111122223333 --profile prod s3 ls
+
+Exit codes: 3 blocked, 4 account check failed, 2 usage or rules error,
+otherwise the exit code of the aws command.
+EOF
+}
+
+# Quote one argument for display in the log and --explain output.
+quote_arg() {
+    if [ -z "$1" ]; then
+        printf "''"
+    elif printf '%s' "$1" | LC_ALL=C grep -q '[^A-Za-z0-9_./:=,@+%-]'; then
+        printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+is_sensitive_opt() {
+    printf '%s' "$1" | grep -Eiq -- "$SENSITIVE_OPT_RE" \
+        && ! printf '%s' "$1" | grep -Eiq -- "$NOT_SENSITIVE_RE"
+}
+
+# Print "aws <args>" with sensitive option values replaced by ***.
+display_command() {
+    local out="aws" redact_next=0 a name
+    for a in "$@"; do
+        if [ "$redact_next" -eq 1 ]; then
+            out="$out ***"
+            redact_next=0
+            continue
+        fi
+        case "$a" in
+            --*=*)
+                name=${a%%=*}
+                if is_sensitive_opt "$name"; then
+                    out="$out $name=***"
+                    continue
+                fi
+                ;;
+            --*)
+                if is_sensitive_opt "$a"; then
+                    redact_next=1
+                fi
+                ;;
+        esac
+        out="$out $(quote_arg "$a")"
+    done
+    printf '%s' "$out"
+}
+
+contains_word() { case "$1" in *" $2 "*) return 0 ;; esac; return 1; }
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+
+RULE_ACTION=()
+RULE_SERVICE=()
+RULE_OP=()
+RULE_COND=()
+RULE_REASON=()
+RULE_SOURCE=()
+
+load_rules_file() {
+    local file="$1" n=0 line action service op cond reason name
+    name=$(basename "$file")
+    if [ ! -r "$file" ]; then
+        err "awsread: can't read rules file: $file"
+        exit "$EXIT_USAGE"
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        case "$line" in ''|'#'*) continue ;; esac
+        # Skip lines that are only spaces.
+        if [ -z "${line//[[:space:]]/}" ]; then continue; fi
+        read -r action service op cond reason <<EOF
+$line
+EOF
+        action=$(lower "$action")
+        if [ "$action" != "allow" ] && [ "$action" != "deny" ] || [ -z "${cond:-}" ]; then
+            err "awsread: bad rule at $file:$n: $line"
+            exit "$EXIT_USAGE"
+        fi
+        RULE_ACTION+=("$action")
+        RULE_SERVICE+=("$(lower "$service")")
+        RULE_OP+=("$(lower "$op")")
+        RULE_COND+=("$(lower "$cond")")
+        RULE_REASON+=("${reason:-}")
+        RULE_SOURCE+=("$name:$n")
+    done < "$file"
+}
+
+# ---------------------------------------------------------------------------
+# Command line parsing
+# ---------------------------------------------------------------------------
+
+SERVICE="-"
+OPERATION="-"
+PROFILE="${AWS_PROFILE:-}"
+HAS_CLI_INPUT=0
+ACCOUNT_ARGS=()
+
+# Fill SERVICE, OPERATION, PROFILE, HAS_CLI_INPUT and ACCOUNT_ARGS from the
+# aws arguments.
+parse_aws_args() {
+    local i=0 n=$# a name stage=service
+    local args=("$@")
+    while [ "$i" -lt "$n" ]; do
+        a=${args[$i]}
+        case "$a" in
+            --cli-input-json|--cli-input-json=*|--cli-input-yaml|--cli-input-yaml=*)
+                HAS_CLI_INPUT=1 ;;
+        esac
+        if [ "$stage" = "rest" ]; then
+            i=$((i + 1))
+            continue
+        fi
+        case "$a" in
+            --*=*)
+                name=${a%%=*}
+                [ "$name" = "--profile" ] && PROFILE=${a#*=}
+                if contains_word "$ACCOUNT_CHECK_OPTS" "$name"; then ACCOUNT_ARGS+=("$a"); fi
+                ;;
+            --*)
+                if contains_word "$GLOBAL_VALUE_OPTS" "$a" && [ $((i + 1)) -lt "$n" ]; then
+                    [ "$a" = "--profile" ] && PROFILE=${args[$((i + 1))]}
+                    if contains_word "$ACCOUNT_CHECK_OPTS" "$a"; then
+                        ACCOUNT_ARGS+=("$a" "${args[$((i + 1))]}")
+                    fi
+                    i=$((i + 1))
+                elif contains_word "$ACCOUNT_CHECK_FLAGS" "$a"; then
+                    ACCOUNT_ARGS+=("$a")
+                fi
+                ;;
+            *)
+                if [ "$stage" = "service" ]; then
+                    SERVICE=$(lower "$a")
+                    stage=operation
+                else
+                    OPERATION=$(lower "$a")
+                    stage=rest
+                fi
+                ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
+# True if one argument meets a rule condition such as "--with-decryption".
+# Abbreviated options (--with-decr) count too, since the CLI may accept them.
+arg_meets() {
+    local arg cond="$1"
+    shift
+    for arg in "$@"; do
+        arg=$(lower "$arg")
+        case "$cond" in
+            --*)
+                case "$arg" in
+                    --?*)
+                        arg=${arg%%=*}
+                        case "$cond" in "$arg"*) return 0 ;; esac
+                        ;;
+                esac
+                ;;
+            *)
+                [ "$arg" = "$cond" ] && return 0
+                case "$arg" in *"=$cond") return 0 ;; esac
+                ;;
+        esac
+    done
+    return 1
+}
+
+condition_holds() {
+    local action="$1" cond="$2"
+    shift 2
+    [ "$cond" = "-" ] && return 0
+    # The check can't see inside --cli-input-json/--cli-input-yaml, so a deny
+    # rule's condition is treated as met (fail closed).
+    if [ "$action" = "deny" ] && [ "$HAS_CLI_INPUT" -eq 1 ]; then return 0; fi
+    case "$cond" in
+        '!'*)
+            if arg_meets "${cond#!}" "$@"; then return 1; fi
+            return 0
+            ;;
+        *)
+            arg_meets "$cond" "$@"
+            ;;
+    esac
+}
+
+DECISION=""
+DECISION_REASON=""
+DECISION_RULE=""
+
+# Decide on the command. Sets DECISION (allow/deny), DECISION_REASON and
+# DECISION_RULE.
+decide() {
+    local i=0 count=${#RULE_ACTION[@]}
+    while [ "$i" -lt "$count" ]; do
+        # shellcheck disable=SC2053  # the rule fields are glob patterns
+        if [[ "$SERVICE" == ${RULE_SERVICE[$i]} ]] && [[ "$OPERATION" == ${RULE_OP[$i]} ]] \
+            && condition_holds "${RULE_ACTION[$i]}" "${RULE_COND[$i]}" "$@"; then
+            DECISION=${RULE_ACTION[$i]}
+            DECISION_REASON=${RULE_REASON[$i]}
+            DECISION_RULE="${RULE_ACTION[$i]} ${RULE_SERVICE[$i]} ${RULE_OP[$i]} ${RULE_COND[$i]} (${RULE_SOURCE[$i]})"
+            return
+        fi
+        i=$((i + 1))
+    done
+    DECISION=deny
+    DECISION_REASON="Not on the read-only allow list."
+    DECISION_RULE="no rule matched (default deny)"
+}
+
+# Block CLI aliases (~/.aws/cli/alias) that share the service or operation
+# name, since an alias can run a different command than the one checked.
+check_alias() {
+    local file section="" line key
+    local files=()
+    if [ -n "${AWSREAD_ALIAS_FILE:-}" ]; then
+        files+=("$AWSREAD_ALIAS_FILE")
+    else
+        [ -n "${AWS_CONFIG_FILE:-}" ] && files+=("$(dirname "$AWS_CONFIG_FILE")/cli/alias")
+        files+=("$HOME/.aws/cli/alias")
+    fi
+    for file in "${files[@]}"; do
+        [ -r "$file" ] || continue
+        section=""
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%$'\r'}
+            case "$line" in
+                '['*']')
+                    section=$(lower "$(printf '%s' "$line" | sed 's/^\[[[:space:]]*//; s/[[:space:]]*\]$//; s/[[:space:]][[:space:]]*/ /g')")
+                    continue
+                    ;;
+                [[:space:]]*|'#'*|';'*|'') continue ;;
+            esac
+            case "$line" in *=*) ;; *) continue ;; esac
+            key=$(lower "$(printf '%s' "${line%%=*}" | sed 's/[[:space:]]*$//')")
+            if [ "$section" = "toplevel" ] && [ "$key" = "$SERVICE" ]; then
+                DECISION=deny
+                DECISION_REASON="'$SERVICE' is an AWS CLI alias, so the real command can't be checked."
+                DECISION_RULE="alias in $file"
+                return
+            fi
+            if [ "$section" = "command $SERVICE" ] && [ "$key" = "$OPERATION" ]; then
+                DECISION=deny
+                DECISION_REASON="'$SERVICE $OPERATION' is an AWS CLI alias, so the real command can't be checked."
+                DECISION_RULE="alias in $file"
+                return
+            fi
+        done < "$file"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+LOG_ENABLED=1
+LOG_FILE="${AWSREAD_LOG_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/awsread/history.log}"
+
+write_log() {
+    local status="$1" code="$2" cmd="$3" stamp
+    [ "$LOG_ENABLED" -eq 1 ] || return 0
+    stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+    if ! printf '%s\t%s\texit=%s\tprofile=%s\t%s\n' \
+        "$stamp" "$status" "$code" "${PROFILE:--}" "$cmd" >> "$LOG_FILE" 2>/dev/null; then
+        err "awsread: warning: can't write log file $LOG_FILE"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+    local explain=0 list_rules=0
+    local expect_account="${AWSREAD_EXPECT_ACCOUNT:-}"
+    local rules_file="${AWSREAD_RULES:-}"
+    local local_rules="${AWSREAD_LOCAL_RULES:-${XDG_CONFIG_HOME:-$HOME/.config}/awsread/local.rules}"
+    local aws_bin="${AWSREAD_AWS_BIN:-aws}"
+    local dir
+
+    # awsread's own options come before the aws arguments.
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --explain) explain=1; shift ;;
+            --expect-account)
+                [ $# -ge 2 ] || { err "awsread: --expect-account needs an account ID"; exit "$EXIT_USAGE"; }
+                expect_account=$2; shift 2 ;;
+            --expect-account=*) expect_account=${1#*=}; shift ;;
+            --rules)
+                [ $# -ge 2 ] || { err "awsread: --rules needs a file"; exit "$EXIT_USAGE"; }
+                rules_file=$2; shift 2 ;;
+            --rules=*) rules_file=${1#*=}; shift ;;
+            --log-file)
+                [ $# -ge 2 ] || { err "awsread: --log-file needs a file"; exit "$EXIT_USAGE"; }
+                LOG_FILE=$2; shift 2 ;;
+            --log-file=*) LOG_FILE=${1#*=}; shift ;;
+            --no-log) LOG_ENABLED=0; shift ;;
+            --list-rules) list_rules=1; shift ;;
+            --awsread-version) printf 'awsread %s\n' "$AWSREAD_VERSION"; exit 0 ;;
+            -h|--help) usage; exit 0 ;;
+            *) break ;;
+        esac
+    done
+
+    if [ -n "$expect_account" ] && ! printf '%s' "$expect_account" | grep -Eq '^[0-9]{12}$'; then
+        err "awsread: --expect-account must be a 12-digit account ID"
+        exit "$EXIT_USAGE"
+    fi
+
+    if [ -z "$rules_file" ]; then
+        dir=$(script_dir)
+        if [ -r "$dir/../rules/awsread.rules" ]; then
+            rules_file="$dir/../rules/awsread.rules"
+        else
+            rules_file="$dir/../share/awsread/awsread.rules"
+        fi
+    fi
+    if [ -r "$local_rules" ]; then
+        load_rules_file "$local_rules"
+    fi
+    load_rules_file "$rules_file"
+
+    if [ "$list_rules" -eq 1 ]; then
+        local i=0
+        printf '%-6s %-20s %-34s %-18s %s\n' ACTION SERVICE OPERATION CONDITION SOURCE
+        while [ "$i" -lt "${#RULE_ACTION[@]}" ]; do
+            printf '%-6s %-20s %-34s %-18s %s\n' "${RULE_ACTION[$i]}" "${RULE_SERVICE[$i]}" \
+                "${RULE_OP[$i]}" "${RULE_COND[$i]}" "${RULE_SOURCE[$i]}"
+            i=$((i + 1))
+        done
+        exit 0
+    fi
+
+    if [ $# -eq 0 ]; then
+        usage >&2
+        exit "$EXIT_USAGE"
+    fi
+
+    parse_aws_args "$@"
+    decide "$@"
+    if [ "$DECISION" = "allow" ]; then
+        check_alias
+    fi
+
+    local shown
+    shown=$(display_command "$@")
+
+    if [ "$explain" -eq 1 ]; then
+        printf 'Command  : %s\n' "$shown"
+        printf 'Service  : %s\n' "$SERVICE"
+        printf 'Operation: %s\n' "$OPERATION"
+        if [ "$DECISION" = "allow" ]; then
+            printf 'Decision : ALLOWED\n'
+        else
+            printf 'Decision : BLOCKED\n'
+        fi
+        printf 'Rule     : %s\n' "$DECISION_RULE"
+        printf 'Reason   : %s\n' "$DECISION_REASON"
+        if [ -n "$expect_account" ]; then
+            printf 'Account  : would check that the account is %s\n' "$expect_account"
+        fi
+        printf 'Nothing was sent to AWS (--explain).\n'
+        write_log EXPLAIN 0 "$shown"
+        exit 0
+    fi
+
+    if [ "$DECISION" != "allow" ]; then
+        err "awsread: BLOCKED $SERVICE $OPERATION"
+        err "  Reason: $DECISION_REASON"
+        err "  Rule:   $DECISION_RULE"
+        err "  Nothing was sent to AWS. Use --explain to check a command first."
+        write_log BLOCKED "$EXIT_BLOCKED" "$shown"
+        exit "$EXIT_BLOCKED"
+    fi
+
+    if ! command -v "$aws_bin" >/dev/null 2>&1; then
+        err "awsread: can't find the AWS CLI ('$aws_bin'). Install it or set AWSREAD_AWS_BIN."
+        exit "$EXIT_NO_AWS"
+    fi
+
+    # The aws process must not prompt for a different command.
+    export AWS_CLI_AUTO_PROMPT=off
+
+    if [ -n "$expect_account" ]; then
+        local actual
+        actual=$("$aws_bin" ${ACCOUNT_ARGS[@]+"${ACCOUNT_ARGS[@]}"} sts get-caller-identity \
+            --query Account --output text 2>/dev/null | tr -d '[:space:]')
+        if [ "$actual" != "$expect_account" ]; then
+            err "awsread: BLOCKED account check failed"
+            err "  Expected account: $expect_account"
+            err "  Profile account:  ${actual:-unknown (sign in first, for example: aws sso login)}"
+            err "  The command was not run."
+            write_log ACCOUNT_MISMATCH "$EXIT_ACCOUNT" "$shown"
+            exit "$EXIT_ACCOUNT"
+        fi
+    fi
+
+    local code=0
+    "$aws_bin" "$@" || code=$?
+    write_log ALLOWED "$code" "$shown"
+    exit "$code"
+}
+
+main "$@"
